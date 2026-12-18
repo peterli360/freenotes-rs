@@ -447,6 +447,11 @@ function closeMenu() {
   }
 }
 
+/** Anchor rect for a menu opened at a pointer position (right-click). */
+function anchorAtPoint(x, y) {
+  return { left: x, right: x, top: y, bottom: y };
+}
+
 function openMenu({ anchor, align = 'start', width = 220, label = '', items }) {
   closeMenu();
   const menuRoot = $('#menu-root');
@@ -1714,6 +1719,52 @@ function openMoreMenu(anchor) {
   openMenu({ anchor, align: 'end', width: 236, label: '备忘录操作', items });
 }
 
+/** Right-click menu for a note row in the middle list. */
+function openNoteContextMenu(note, anchor) {
+  if (note.deletedAt !== null) {
+    openMenu({
+      anchor,
+      width: 184,
+      label: '备忘录操作',
+      items: [
+        {
+          iconHtml: icon('rotate-ccw', 14, 1.9),
+          label: '恢复',
+          onSelect: () => restoreNote(note.id),
+        },
+        { type: 'separator' },
+        {
+          iconHtml: icon('trash-2', 14, 1.9),
+          label: '永久删除',
+          destructive: true,
+          onSelect: () => openConfirm({ kind: 'delete-note', noteId: note.id }),
+        },
+      ],
+    });
+    return;
+  }
+  openMenu({
+    anchor,
+    width: 184,
+    label: '备忘录操作',
+    items: [
+      {
+        iconHtml: icon('pin', 14, 1.9),
+        label: note.pinned ? '取消置顶' : '置顶',
+        onSelect: () => updateNote(note.id, { pinned: !note.pinned }),
+      },
+      { iconHtml: icon('copy', 14, 1.9), label: '复制备忘录', onSelect: () => duplicateNote(note.id) },
+      { type: 'separator' },
+      {
+        iconHtml: icon('trash-2', 14, 1.9),
+        label: '移到最近删除',
+        destructive: true,
+        onSelect: () => moveNoteToTrash(note.id),
+      },
+    ],
+  });
+}
+
 function openFolderMenu(folder, anchor) {
   const canDelete = folders().length > 1;
   openMenu({
@@ -2336,6 +2387,19 @@ function wireStaticEvents() {
     clearDropTargets();
   });
 
+  // Note list: right-click on a row opens a menu with delete (or restore /
+  // delete forever for trashed notes).
+  noteListPane.addEventListener('contextmenu', (event) => {
+    const row = event.target.closest?.('.note-row');
+    if (!row) return;
+    const note = state.data?.notes.find((entry) => entry.id === row.dataset.noteId);
+    if (!note) return;
+    event.preventDefault();
+    const anchor = anchorAtPoint(event.clientX, event.clientY);
+    if (state.selectedNoteId !== note.id) selectNote(note.id);
+    openNoteContextMenu(note, anchor);
+  });
+
   // Sidebar: drag & drop targets for folders and trash
   const dropSelector = '.sidebar-folder, .sidebar-trash';
   const clearDropTargets = (keep = null) => {
@@ -2376,6 +2440,17 @@ function wireStaticEvents() {
     } else if (target.classList.contains('sidebar-trash')) {
       if (note.deletedAt === null) moveNoteToTrash(noteId);
     }
+  });
+
+  // Sidebar: right-click on a folder opens its management menu
+  // (rename / new folder / delete), matching the original app.
+  sidebarEl.addEventListener('contextmenu', (event) => {
+    const folderEl = event.target.closest?.('.sidebar-folder');
+    if (!folderEl) return;
+    const folder = folders().find((entry) => entry.id === folderEl.dataset.folderId);
+    if (!folder) return;
+    event.preventDefault();
+    openFolderMenu(folder, anchorAtPoint(event.clientX, event.clientY));
   });
 
   // Title bar: search, drag, window focus
