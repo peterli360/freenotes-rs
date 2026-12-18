@@ -52,6 +52,7 @@ const state = {
 };
 
 let editorController = null;
+let contextTaskItem = null;
 let dragNoteId = null;
 let searchTimer = null;
 let searchSeq = 0;
@@ -2336,6 +2337,36 @@ function wireStaticEvents() {
       event.target.value = '';
       if (file) void handleEditorImage(file);
     }
+  });
+
+  // Right-click on a task-list item: keep the native WebView2 context menu
+  // (返回 / 刷新 / 另存为 / 打印 / 更多工具) untouched and let the Rust side
+  // prepend a "删除该事项" entry only when the pointer is over a task item
+  // inside an editable note.
+  const updateContextMenuTarget = (event) => {
+    const li = event.target.closest?.('li[data-type="taskItem"]');
+    const valid = Boolean(li && editorPane.contains(li) && state.editingNoteId && state.editingEditable);
+    contextTaskItem = valid ? li : null;
+    invoke('context_menu_target', { kind: valid ? 'task-item' : 'none' }).catch(() => {});
+  };
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (event.button === 2) updateContextMenuTarget(event);
+    },
+    true,
+  );
+  document.addEventListener('contextmenu', updateContextMenuTarget, true);
+  // Called by the Rust side when the native "删除该事项" item is clicked.
+  window.__freenotesDeleteContextTaskItem = () => {
+    const item = contextTaskItem;
+    contextTaskItem = null;
+    if (item && item.isConnected && editorController && state.editingEditable) {
+      editorController.deleteTaskListItem(item);
+    }
+  };
+  invoke('install_native_context_menu').catch((error) => {
+    console.warn('[freenotes-rs] native context menu unavailable', error);
   });
 
   // Note list: selection, keyboard navigation, dragging

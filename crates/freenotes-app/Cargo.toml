@@ -23,3 +23,8 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com"] }
+windows-core = "0.62"

@@ -583,6 +583,26 @@ export function createEditor(root, options = {}) {
     notifyChange(true);
   }
 
+  /** Remove one task-list entry (used by the right-click "删除该事项" action). */
+  function deleteTaskListItem(item) {
+    if (!editable || destroyed || !item || !root.contains(item)) return;
+    const list = item.parentElement;
+    if (!list) return;
+    const next = item.nextElementSibling || item.previousElementSibling;
+    item.remove();
+    let caretTarget = null;
+    if (!list.children.length) {
+      const paragraph = document.createElement('p');
+      paragraph.innerHTML = '<br>';
+      list.replaceWith(paragraph);
+      caretTarget = paragraph;
+    } else if (next && next.isConnected) {
+      caretTarget = next.querySelector(':scope > div > p') || next.querySelector(':scope > div') || next;
+    }
+    if (caretTarget) placeCaretAtEnd(caretTarget);
+    notifyChange(true);
+  }
+
   // ---------------------------------------------------------------- tables ---
   function insertTable(rows = 3, cols = 3) {
     ensureFocusInEditor();
@@ -960,6 +980,7 @@ export function createEditor(root, options = {}) {
     toggleBulletList,
     toggleOrderedList,
     toggleTaskList,
+    deleteTaskListItem,
     setParagraph: () => setBlock('P'),
     setHeading: (level) => setBlock(`H${level}`),
     toggleCodeBlock: () => setBlock('PRE'),

@@ -51,6 +51,11 @@ static RE_PRE_RESTORE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^pre-restore-\d{4}-\d{2}-\d{2}-\d{6}\.db$").expect("valid regex")
 });
 
+/// Set by the webview right before a native context menu is requested:
+/// `true` when the right-click target is a task-list item in the editor.
+#[cfg(windows)]
+static CONTEXT_MENU_ON_TASK_ITEM: AtomicBool = AtomicBool::new(false);
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -504,6 +509,119 @@ fn window_destroy(window: WebviewWindow) {
 #[tauri::command]
 fn window_focus_state(window: WebviewWindow) -> bool {
     window.is_focused().unwrap_or(false)
+}
+
+/// Remember what the right-click target was so the native context menu
+/// handler (Windows) knows whether to add the "删除该事项" item.
+#[tauri::command]
+fn context_menu_target(kind: String) {
+    #[cfg(windows)]
+    CONTEXT_MENU_ON_TASK_ITEM.store(kind == "task-item", Ordering::SeqCst);
+    #[cfg(not(windows))]
+    let _ = kind;
+}
+
+/// Append a custom "删除该事项" command to the WebView2 native context menu
+/// while keeping every built-in item (返回/刷新/另存为/打印/更多工具…).
+/// No-op on platforms without the WebView2 native menu.
+#[tauri::command]
+async fn install_native_context_menu(window: WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        install_windows_context_menu(&window)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn install_windows_context_menu(window: &WebviewWindow) -> Result<(), String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2_11, ICoreWebView2ContextMenuRequestedEventArgs,
+        ICoreWebView2Environment9, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+    };
+    use webview2_com::{ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler};
+    use windows::Win32::System::Com::IStream;
+    use windows_core::{Interface, HSTRING};
+
+    window
+        .with_webview(|webview| {
+            let result: windows_core::Result<()> = (|| {
+                let controller = webview.controller();
+                let core: ICoreWebView2 = unsafe { controller.CoreWebView2()? };
+                let core11: ICoreWebView2_11 = core.cast()?;
+                let environment: ICoreWebView2Environment9 = webview.environment().cast()?;
+
+                let delete_label = HSTRING::from("删除该事项");
+                let delete_item = unsafe {
+                    environment.CreateContextMenuItem(
+                        &delete_label,
+                        None::<&IStream>,
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                    )?
+                };
+                let separator_label = HSTRING::from("");
+                let separator_item = unsafe {
+                    environment.CreateContextMenuItem(
+                        &separator_label,
+                        None::<&IStream>,
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+                    )?
+                };
+
+                // Clicking the custom item runs the editor's delete handler.
+                let script_core = core.clone();
+                let click_handler =
+                    CustomItemSelectedEventHandler::create(Box::new(move |_sender, _args| {
+                        let script = HSTRING::from(
+                            "window.__freenotesDeleteContextTaskItem && window.__freenotesDeleteContextTaskItem()",
+                        );
+                        let _ = unsafe {
+                            script_core.ExecuteScript(
+                                &script,
+                                None::<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2ExecuteScriptCompletedHandler>,
+                            )
+                        };
+                        Ok(())
+                    }));
+                let mut click_token = 0i64;
+                unsafe { delete_item.add_CustomItemSelected(&click_handler, &mut click_token)? };
+
+                // Keep the native menu intact; only prepend our item when the
+                // right-click happened on a task-list entry.
+                let delete_for_event = delete_item.clone();
+                let separator_for_event = separator_item.clone();
+                let menu_handler = ContextMenuRequestedEventHandler::create(Box::new(
+                    move |_sender, args: Option<ICoreWebView2ContextMenuRequestedEventArgs>| {
+                        if let Some(args) = args {
+                            if CONTEXT_MENU_ON_TASK_ITEM.load(Ordering::SeqCst) {
+                                if let Ok(items) = unsafe { args.MenuItems() } {
+                                    let _ = unsafe { items.InsertValueAtIndex(0, &delete_for_event) };
+                                    let _ = unsafe { items.InsertValueAtIndex(1, &separator_for_event) };
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                let mut menu_token = 0i64;
+                unsafe { core11.add_ContextMenuRequested(&menu_handler, &mut menu_token)? };
+
+                // The webview holds its own references; leak our handles so
+                // they live for the lifetime of the window.
+                std::mem::forget(click_handler);
+                std::mem::forget(menu_handler);
+                Ok(())
+            })();
+            if let Err(error) = result {
+                eprintln!("[freenotes-rs] Failed to install native context menu: {error}");
+            }
+        })
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,7 +1129,9 @@ pub fn run() {
             window_start_dragging,
             window_close,
             window_destroy,
-            window_focus_state
+            window_focus_state,
+            context_menu_target,
+            install_native_context_menu
         ])
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Focused(focused) => {
