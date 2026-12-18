@@ -2407,10 +2407,28 @@ function wireStaticEvents() {
     }
   });
 
-  const trafficLights = $('.traffic-lights');
-  const updateWindowFocus = () => trafficLights?.classList.toggle('window-focused', document.hasFocus());
-  window.addEventListener('focus', updateWindowFocus);
-  window.addEventListener('blur', updateWindowFocus);
+  // Window focus drives the traffic-light colours. WebView2 can miss or delay
+  // the first focus event right after startup, which used to leave the three
+  // buttons grey until the window was blurred and focused again. Ask the
+  // native window for its state at launch and follow native focus events.
+  const setWindowFocused = (focused) => {
+    document.querySelector('.traffic-lights')?.classList.toggle('window-focused', Boolean(focused));
+  };
+  const syncWindowFocus = () => {
+    invoke('window_focus_state')
+      .then((focused) => setWindowFocused(focused))
+      .catch(() => setWindowFocused(document.hasFocus()));
+  };
+  setWindowFocused(document.hasFocus());
+  window.addEventListener('focus', () => setWindowFocused(true));
+  window.addEventListener('blur', () => setWindowFocused(false));
+  requestAnimationFrame(syncWindowFocus);
+  [60, 200, 500, 1000].forEach((delay) => setTimeout(syncWindowFocus, delay));
+  tauri?.event
+    ?.listen('freenotes-window-focus', (event) => setWindowFocused(Boolean(event.payload)))
+    .catch((error) => console.warn('[freenotes-rs] focus listener failed', error));
+  window.addEventListener('pointerdown', () => setWindowFocused(true), true);
+  window.addEventListener('keydown', () => setWindowFocused(true), true);
 
   // Toolbar state follows the selection
   document.addEventListener('selectionchange', () => {

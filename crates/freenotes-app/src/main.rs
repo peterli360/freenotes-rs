@@ -498,6 +498,14 @@ fn window_destroy(window: WebviewWindow) {
     let _ = window.destroy();
 }
 
+/// Current OS-level focus state of the window. The webview's own
+/// `document.hasFocus()` / `focus` event can be unreliable right after
+/// startup on WebView2, so the UI asks the native window instead.
+#[tauri::command]
+fn window_focus_state(window: WebviewWindow) -> bool {
+    window.is_focused().unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Dialogs helpers
 // ---------------------------------------------------------------------------
@@ -1002,10 +1010,14 @@ pub fn run() {
             window_toggle_maximize,
             window_start_dragging,
             window_close,
-            window_destroy
+            window_destroy,
+            window_focus_state
         ])
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Focused(focused) => {
+                let _ = window.emit("freenotes-window-focus", *focused);
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let state = window.state::<AppState>();
                 if state.allow_close.load(Ordering::SeqCst) {
                     return;
@@ -1021,6 +1033,7 @@ pub fn run() {
                     }
                 });
             }
+            _ => {}
         })
         .build(tauri::generate_context!())
         .expect("error while building FreeNotes RS");
