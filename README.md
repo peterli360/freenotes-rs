@@ -32,7 +32,19 @@ cargo build --release -p freenotes-app
 cargo test -p freenotes-core
 ```
 
-`tauri.conf.json` 里关闭了安装包打包（`bundle.active = false`），`cargo build --release` 直接产出可双击运行的单文件 `freenotes.exe`（前端资源已内嵌）。如果以后要打 MSI/NSIS/dmg 安装包，可以安装 Tauri CLI 并启用 `bundle` 配置。
+`cargo build --release` 直接产出可双击运行的单文件 `freenotes.exe`（前端资源已内嵌）。
+
+**macOS 构建**：仓库自带 `.github/workflows/macos.yml`，推送到 `main` 或打 `v*` 标签时会自动在 GitHub 的 macOS 构建机上编译 **Universal（Apple Silicon + Intel）** 版本，产出 `.dmg` 与 `.app.zip` 并附加到 GitHub Release（`v0.1.0`）。也可以在 Mac 上本地构建：
+
+```bash
+npm install -g @tauri-apps/cli@^2
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cd crates/freenotes-app
+tauri build --target universal-apple-darwin --bundles app,dmg
+# 产物：target/universal-apple-darwin/release/bundle/{macos,dmg}/
+```
+
+macOS 包使用 ad-hoc 签名（`signingIdentity: "-"`）、未做 Apple 公证，首次打开可能需要在“系统设置 → 隐私与安全性”里选择“仍要打开”，或执行 `xattr -dr com.apple.quarantine /Applications/FreeNotes\ RS.app`。
 
 如果 crates.io 下载较慢，可以在 `~/.cargo/config.toml` 里配置任意可用镜像，例如：
 

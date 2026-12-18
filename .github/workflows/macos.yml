@@ -1,0 +1,73 @@
+name: Build macOS release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - ".github/workflows/macos.yml"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    env:
+      RELEASE_TAG: v0.1.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (universal Apple targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            macos-cargo-
+
+      - name: Install Tauri CLI
+        run: npm install -g @tauri-apps/cli@^2
+
+      - name: Build macOS app (universal) and DMG
+        working-directory: crates/freenotes-app
+        run: |
+          set -euo pipefail
+          tauri build --target universal-apple-darwin --bundles app,dmg
+          BUNDLE="$GITHUB_WORKSPACE/target/universal-apple-darwin/release/bundle"
+          DIST="$GITHUB_WORKSPACE/dist-macos"
+          mkdir -p "$DIST"
+          ditto -c -k --keepParent "$BUNDLE/macos/FreeNotes RS.app" "$DIST/FreeNotesRS-0.1.0-macos-universal.zip"
+          cp "$BUNDLE/dmg/"*.dmg "$DIST/FreeNotesRS-0.1.0-macos-universal.dmg"
+          (cd "$DIST" && shasum -a 256 FreeNotesRS-0.1.0-macos-universal.dmg FreeNotesRS-0.1.0-macos-universal.zip > SHA256SUMS-macos.txt && cat SHA256SUMS-macos.txt)
+          ls -la "$DIST"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freenotes-rs-macos
+          path: dist-macos/*
+
+      - name: Attach to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist-macos/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist-macos/* --title "FreeNotes RS $RELEASE_TAG" --notes-file release-assets/RELEASE_NOTES.md
+          fi
