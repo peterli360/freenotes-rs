@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -51,10 +51,26 @@ static RE_PRE_RESTORE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^pre-restore-\d{4}-\d{2}-\d{2}-\d{6}\.db$").expect("valid regex")
 });
 
-/// Set by the webview right before a native context menu is requested:
-/// `true` when the right-click target is a task-list item in the editor.
+/// Set by the webview right before a native context menu is requested so the
+/// Windows menu handler knows which app commands to merge in front of the
+/// built-in WebView2 items.
 #[cfg(windows)]
-static CONTEXT_MENU_ON_TASK_ITEM: AtomicBool = AtomicBool::new(false);
+const CTX_NONE: u8 = 0;
+#[cfg(windows)]
+const CTX_TASK_ITEM: u8 = 1;
+#[cfg(windows)]
+const CTX_NOTE_ACTIVE: u8 = 2;
+#[cfg(windows)]
+const CTX_NOTE_PINNED: u8 = 3;
+#[cfg(windows)]
+const CTX_NOTE_TRASH: u8 = 4;
+#[cfg(windows)]
+const CTX_FOLDER: u8 = 5;
+#[cfg(windows)]
+const CTX_FOLDER_NO_DELETE: u8 = 6;
+
+#[cfg(windows)]
+static CONTEXT_MENU_KIND: AtomicU8 = AtomicU8::new(CTX_NONE);
 
 // ---------------------------------------------------------------------------
 // State
@@ -512,18 +528,29 @@ fn window_focus_state(window: WebviewWindow) -> bool {
 }
 
 /// Remember what the right-click target was so the native context menu
-/// handler (Windows) knows whether to add the "删除该事项" item.
+/// handler (Windows) knows which app commands to merge into the menu.
 #[tauri::command]
 fn context_menu_target(kind: String) {
     #[cfg(windows)]
-    CONTEXT_MENU_ON_TASK_ITEM.store(kind == "task-item", Ordering::SeqCst);
+    {
+        let code = match kind.as_str() {
+            "task-item" => CTX_TASK_ITEM,
+            "note-active" => CTX_NOTE_ACTIVE,
+            "note-pinned" => CTX_NOTE_PINNED,
+            "note-trash" => CTX_NOTE_TRASH,
+            "folder" => CTX_FOLDER,
+            "folder-no-delete" => CTX_FOLDER_NO_DELETE,
+            _ => CTX_NONE,
+        };
+        CONTEXT_MENU_KIND.store(code, Ordering::SeqCst);
+    }
     #[cfg(not(windows))]
     let _ = kind;
 }
 
-/// Append a custom "删除该事项" command to the WebView2 native context menu
-/// while keeping every built-in item (返回/刷新/另存为/打印/更多工具…).
-/// No-op on platforms without the WebView2 native menu.
+/// Merge app commands (note/folder/task actions) into the WebView2 native
+/// context menu while keeping every built-in item (返回/刷新/另存为/打印/更多工具…)
+/// intact. No-op on platforms without the WebView2 native menu.
 #[tauri::command]
 async fn install_native_context_menu(window: WebviewWindow) -> Result<(), String> {
     #[cfg(windows)]
@@ -541,12 +568,60 @@ async fn install_native_context_menu(window: WebviewWindow) -> Result<(), String
 fn install_windows_context_menu(window: &WebviewWindow) -> Result<(), String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2_11, ICoreWebView2ContextMenuRequestedEventArgs,
-        ICoreWebView2Environment9, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+        ICoreWebView2ContextMenuItem, ICoreWebView2Environment9,
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
         COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
     };
     use webview2_com::{ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler};
     use windows::Win32::System::Com::IStream;
     use windows_core::{Interface, HSTRING};
+
+    type MenuItem = ICoreWebView2ContextMenuItem;
+
+    fn command_item(
+        env: &ICoreWebView2Environment9,
+        core: &ICoreWebView2,
+        label: &str,
+        action: &'static str,
+    ) -> windows_core::Result<MenuItem> {
+        let label_h = HSTRING::from(label);
+        let item = unsafe {
+            env.CreateContextMenuItem(
+                &label_h,
+                None::<&IStream>,
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+            )?
+        };
+        let click_core = core.clone();
+        let handler = CustomItemSelectedEventHandler::create(Box::new(move |_sender, _args| {
+            let script = HSTRING::from(format!(
+                "window.__freenotesContextAction && window.__freenotesContextAction('{action}')"
+            ));
+            let _ = unsafe {
+                click_core.ExecuteScript(
+                    &script,
+                    None::<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2ExecuteScriptCompletedHandler>,
+                )
+            };
+            Ok(())
+        }));
+        let mut token = 0i64;
+        unsafe { item.add_CustomItemSelected(&handler, &mut token)? };
+        // The webview keeps its own reference; leak ours for the window lifetime.
+        std::mem::forget(handler);
+        Ok(item)
+    }
+
+    fn separator_item(env: &ICoreWebView2Environment9) -> windows_core::Result<MenuItem> {
+        let label_h = HSTRING::from("");
+        unsafe {
+            env.CreateContextMenuItem(
+                &label_h,
+                None::<&IStream>,
+                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
+            )
+        }
+    }
 
     window
         .with_webview(|webview| {
@@ -556,52 +631,75 @@ fn install_windows_context_menu(window: &WebviewWindow) -> Result<(), String> {
                 let core11: ICoreWebView2_11 = core.cast()?;
                 let environment: ICoreWebView2Environment9 = webview.environment().cast()?;
 
-                let delete_label = HSTRING::from("删除该事项");
-                let delete_item = unsafe {
-                    environment.CreateContextMenuItem(
-                        &delete_label,
-                        None::<&IStream>,
-                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
-                    )?
-                };
-                let separator_label = HSTRING::from("");
-                let separator_item = unsafe {
-                    environment.CreateContextMenuItem(
-                        &separator_label,
-                        None::<&IStream>,
-                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
-                    )?
-                };
+                // Task-list items
+                let delete_task = command_item(&environment, &core, "删除该事项", "delete-task-item")?;
+                // Note rows
+                let pin = command_item(&environment, &core, "置顶", "pin")?;
+                let unpin = command_item(&environment, &core, "取消置顶", "unpin")?;
+                let duplicate = command_item(&environment, &core, "复制备忘录", "duplicate")?;
+                let trash = command_item(&environment, &core, "移到最近删除", "trash")?;
+                let restore = command_item(&environment, &core, "恢复", "restore")?;
+                let delete_forever = command_item(&environment, &core, "永久删除", "delete-forever")?;
+                // Folder rows
+                let rename_folder = command_item(&environment, &core, "重命名文件夹", "rename-folder")?;
+                let new_folder = command_item(&environment, &core, "新建文件夹", "new-folder")?;
+                let delete_folder = command_item(&environment, &core, "删除文件夹", "delete-folder")?;
+                // Separators
+                let sep1 = separator_item(&environment)?;
+                let sep2 = separator_item(&environment)?;
 
-                // Clicking the custom item runs the editor's delete handler.
-                let script_core = core.clone();
-                let click_handler =
-                    CustomItemSelectedEventHandler::create(Box::new(move |_sender, _args| {
-                        let script = HSTRING::from(
-                            "window.__freenotesDeleteContextTaskItem && window.__freenotesDeleteContextTaskItem()",
-                        );
-                        let _ = unsafe {
-                            script_core.ExecuteScript(
-                                &script,
-                                None::<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2ExecuteScriptCompletedHandler>,
-                            )
-                        };
-                        Ok(())
-                    }));
-                let mut click_token = 0i64;
-                unsafe { delete_item.add_CustomItemSelected(&click_handler, &mut click_token)? };
-
-                // Keep the native menu intact; only prepend our item when the
-                // right-click happened on a task-list entry.
-                let delete_for_event = delete_item.clone();
-                let separator_for_event = separator_item.clone();
+                // Keep the native menu intact; only prepend app commands for
+                // the kind of element that was right-clicked.
                 let menu_handler = ContextMenuRequestedEventHandler::create(Box::new(
                     move |_sender, args: Option<ICoreWebView2ContextMenuRequestedEventArgs>| {
                         if let Some(args) = args {
-                            if CONTEXT_MENU_ON_TASK_ITEM.load(Ordering::SeqCst) {
+                            let kind = CONTEXT_MENU_KIND.load(Ordering::SeqCst);
+                            if kind != CTX_NONE {
                                 if let Ok(items) = unsafe { args.MenuItems() } {
-                                    let _ = unsafe { items.InsertValueAtIndex(0, &delete_for_event) };
-                                    let _ = unsafe { items.InsertValueAtIndex(1, &separator_for_event) };
+                                    let mut index: u32 = 0;
+                                    let mut insert = |item: &MenuItem| {
+                                        let _ = unsafe { items.InsertValueAtIndex(index, item) };
+                                        index += 1;
+                                    };
+                                    match kind {
+                                        CTX_TASK_ITEM => {
+                                            insert(&delete_task);
+                                            insert(&sep1);
+                                        }
+                                        CTX_NOTE_ACTIVE => {
+                                            insert(&pin);
+                                            insert(&duplicate);
+                                            insert(&sep1);
+                                            insert(&trash);
+                                            insert(&sep2);
+                                        }
+                                        CTX_NOTE_PINNED => {
+                                            insert(&unpin);
+                                            insert(&duplicate);
+                                            insert(&sep1);
+                                            insert(&trash);
+                                            insert(&sep2);
+                                        }
+                                        CTX_NOTE_TRASH => {
+                                            insert(&restore);
+                                            insert(&sep1);
+                                            insert(&delete_forever);
+                                            insert(&sep2);
+                                        }
+                                        CTX_FOLDER => {
+                                            insert(&rename_folder);
+                                            insert(&new_folder);
+                                            insert(&sep1);
+                                            insert(&delete_folder);
+                                            insert(&sep2);
+                                        }
+                                        CTX_FOLDER_NO_DELETE => {
+                                            insert(&rename_folder);
+                                            insert(&new_folder);
+                                            insert(&sep1);
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
@@ -611,9 +709,8 @@ fn install_windows_context_menu(window: &WebviewWindow) -> Result<(), String> {
                 let mut menu_token = 0i64;
                 unsafe { core11.add_ContextMenuRequested(&menu_handler, &mut menu_token)? };
 
-                // The webview holds its own references; leak our handles so
-                // they live for the lifetime of the window.
-                std::mem::forget(click_handler);
+                // The webview holds its own references; leak our handle so it
+                // lives for the lifetime of the window.
                 std::mem::forget(menu_handler);
                 Ok(())
             })();

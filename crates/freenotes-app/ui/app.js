@@ -52,7 +52,7 @@ const state = {
 };
 
 let editorController = null;
-let contextTaskItem = null;
+let contextMenuTarget = null;
 let dragNoteId = null;
 let searchTimer = null;
 let searchSeq = 0;
@@ -2339,15 +2339,44 @@ function wireStaticEvents() {
     }
   });
 
-  // Right-click on a task-list item: keep the native WebView2 context menu
-  // (返回 / 刷新 / 另存为 / 打印 / 更多工具) untouched and let the Rust side
-  // prepend a "删除该事项" entry only when the pointer is over a task item
-  // inside an editable note.
+  // Right-click context menu.
+  //
+  // On Windows the WebView2 native menu is kept (返回 / 刷新 / 另存为 / 打印 /
+  // 更多工具…) and app commands are merged into it: task-list items get
+  // "删除该事项", note rows get pin/copy/delete (or restore/delete forever in
+  // the trash) and folders get rename/new/delete. On other platforms the
+  // built-in HTML menus below are used for note rows and folders.
   const updateContextMenuTarget = (event) => {
-    const li = event.target.closest?.('li[data-type="taskItem"]');
-    const valid = Boolean(li && editorPane.contains(li) && state.editingNoteId && state.editingEditable);
-    contextTaskItem = valid ? li : null;
-    invoke('context_menu_target', { kind: valid ? 'task-item' : 'none' }).catch(() => {});
+    if (state.platform !== 'win32') {
+      contextMenuTarget = null;
+      return;
+    }
+    const target = event.target;
+    let kind = 'none';
+    let next = null;
+
+    const li = target.closest?.('li[data-type="taskItem"]');
+    if (li && editorPane.contains(li) && state.editingNoteId && state.editingEditable) {
+      kind = 'task-item';
+      next = { kind, taskItem: li };
+    } else {
+      const row = target.closest?.('.note-row');
+      const note = row ? state.data?.notes.find((entry) => entry.id === row.dataset.noteId) : null;
+      if (note) {
+        kind = note.deletedAt !== null ? 'note-trash' : note.pinned ? 'note-pinned' : 'note-active';
+        next = { kind, noteId: note.id };
+      } else {
+        const folderEl = target.closest?.('.sidebar-folder');
+        const folder = folderEl ? folders().find((entry) => entry.id === folderEl.dataset.folderId) : null;
+        if (folder) {
+          kind = folders().length > 1 ? 'folder' : 'folder-no-delete';
+          next = { kind, folderId: folder.id };
+        }
+      }
+    }
+
+    contextMenuTarget = next;
+    invoke('context_menu_target', { kind }).catch(() => {});
   };
   document.addEventListener(
     'pointerdown',
@@ -2357,14 +2386,59 @@ function wireStaticEvents() {
     true,
   );
   document.addEventListener('contextmenu', updateContextMenuTarget, true);
-  // Called by the Rust side when the native "删除该事项" item is clicked.
-  window.__freenotesDeleteContextTaskItem = () => {
-    const item = contextTaskItem;
-    contextTaskItem = null;
-    if (item && item.isConnected && editorController && state.editingEditable) {
-      editorController.deleteTaskListItem(item);
+
+  // Called by the Rust side when a native menu command is clicked.
+  window.__freenotesContextAction = (action) => {
+    const target = contextMenuTarget;
+    contextMenuTarget = null;
+    if (!target) return;
+
+    if (action === 'delete-task-item') {
+      const item = target.taskItem;
+      if (item && item.isConnected && editorController && state.editingEditable) {
+        editorController.deleteTaskListItem(item);
+      }
+      return;
+    }
+
+    if (target.noteId) {
+      const noteId = target.noteId;
+      switch (action) {
+        case 'pin':
+          updateNote(noteId, { pinned: true });
+          break;
+        case 'unpin':
+          updateNote(noteId, { pinned: false });
+          break;
+        case 'duplicate':
+          duplicateNote(noteId);
+          break;
+        case 'trash':
+          moveNoteToTrash(noteId);
+          break;
+        case 'restore':
+          restoreNote(noteId);
+          break;
+        case 'delete-forever':
+          openConfirm({ kind: 'delete-note', noteId });
+          break;
+        default:
+          break;
+      }
+      return;
+    }
+
+    if (target.folderId) {
+      const folder = folders().find((entry) => entry.id === target.folderId);
+      if (!folder) return;
+      if (action === 'rename-folder') openRenameFolderDialog(folder);
+      else if (action === 'new-folder') openNewFolderDialog();
+      else if (action === 'delete-folder') openConfirm({ kind: 'delete-folder', folderId: folder.id });
     }
   };
+  // Backwards-compatible alias used by earlier builds/tests.
+  window.__freenotesDeleteContextTaskItem = () => window.__freenotesContextAction('delete-task-item');
+
   invoke('install_native_context_menu').catch((error) => {
     console.warn('[freenotes-rs] native context menu unavailable', error);
   });
@@ -2418,11 +2492,11 @@ function wireStaticEvents() {
     clearDropTargets();
   });
 
-  // Note list: right-click on a row opens a menu with delete (or restore /
-  // delete forever for trashed notes).
+  // Note list: right-click on a row. On Windows the actions are merged into
+  // the WebView2 native menu; elsewhere the in-app HTML menu is used.
   noteListPane.addEventListener('contextmenu', (event) => {
     const row = event.target.closest?.('.note-row');
-    if (!row) return;
+    if (!row || state.platform === 'win32') return;
     const note = state.data?.notes.find((entry) => entry.id === row.dataset.noteId);
     if (!note) return;
     event.preventDefault();
@@ -2473,11 +2547,11 @@ function wireStaticEvents() {
     }
   });
 
-  // Sidebar: right-click on a folder opens its management menu
-  // (rename / new folder / delete), matching the original app.
+  // Sidebar: right-click on a folder. On Windows the actions are merged into
+  // the WebView2 native menu; elsewhere the in-app HTML menu is used.
   sidebarEl.addEventListener('contextmenu', (event) => {
     const folderEl = event.target.closest?.('.sidebar-folder');
-    if (!folderEl) return;
+    if (!folderEl || state.platform === 'win32') return;
     const folder = folders().find((entry) => entry.id === folderEl.dataset.folderId);
     if (!folder) return;
     event.preventDefault();
